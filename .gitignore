@@ -2,5 +2,10 @@
 __pycache__/
 *.pyc
 data/
-checkpoints/
+outputs/
 .vscode/
+
+# Ignore all checkpoints except the two deployed Assignment 4 models
+checkpoints/*
+!checkpoints/energy_model.pth
+!checkpoints/diffusion_model.pth

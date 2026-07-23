@@ -225,3 +225,617 @@ def train_gan(
         )
 
     return model
+
+
+class ReplayBuffer:
+    """
+    Persistent replay buffer for Energy-Based Model negative samples.
+
+    Most negative samples begin from previously generated images.
+    A small proportion is reinitialized from random noise to maintain
+    sample diversity.
+    """
+
+    def __init__(
+        self,
+        buffer_size=10000,
+        image_shape=(3, 32, 32),
+    ):
+        self.buffer_size = buffer_size
+        self.image_shape = image_shape
+
+        self.images = torch.empty(
+            buffer_size,
+            *image_shape,
+        ).uniform_(-1.0, 1.0)
+
+    def sample(
+        self,
+        batch_size,
+        device,
+        reinitialize_probability=0.05,
+    ):
+        indices = torch.randint(
+            low=0,
+            high=self.buffer_size,
+            size=(batch_size,),
+        )
+
+        samples = (
+            self.images[indices]
+            .clone()
+            .to(device)
+        )
+
+        random_mask = (
+            torch.rand(
+                batch_size,
+                device=device,
+            )
+            < reinitialize_probability
+        )
+
+        number_random = int(
+            random_mask.sum().item()
+        )
+
+        if number_random > 0:
+            samples[random_mask] = torch.empty(
+                number_random,
+                *self.image_shape,
+                device=device,
+            ).uniform_(-1.0, 1.0)
+
+        return samples, indices
+
+    def update(
+        self,
+        indices,
+        samples,
+    ):
+        self.images[indices] = (
+            samples.detach().cpu()
+        )
+
+
+def langevin_sample(
+    model,
+    initial_images,
+    steps=60,
+    step_size=10.0,
+    noise_scale=0.005,
+    gradient_clip=0.03,
+):
+    """
+    Generate negative images using Langevin dynamics.
+
+    The model parameters are temporarily frozen. Gradients are
+    computed only with respect to the input images.
+
+    The images are repeatedly updated toward lower energy:
+
+        image = image - step_size * energy_gradient + noise
+    """
+
+    was_training = model.training
+
+    parameter_gradient_states = [
+        parameter.requires_grad
+        for parameter in model.parameters()
+    ]
+
+    model.eval()
+
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+
+    samples = (
+        initial_images
+        .detach()
+        .clone()
+    )
+
+    with torch.enable_grad():
+        for _ in range(steps):
+            samples = samples.detach()
+
+            with torch.no_grad():
+                samples.add_(
+                    noise_scale
+                    * torch.randn_like(samples)
+                )
+
+                samples.clamp_(
+                    -1.0,
+                    1.0,
+                )
+
+            samples.requires_grad_(True)
+
+            total_energy = model(samples).sum()
+
+            image_gradients = torch.autograd.grad(
+                outputs=total_energy,
+                inputs=samples,
+                create_graph=False,
+                retain_graph=False,
+            )[0]
+
+            image_gradients = image_gradients.clamp(
+                min=-gradient_clip,
+                max=gradient_clip,
+            )
+
+            with torch.no_grad():
+                samples = (
+                    samples
+                    - step_size * image_gradients
+                )
+
+                samples.clamp_(
+                    -1.0,
+                    1.0,
+                )
+
+    for parameter, requires_grad in zip(
+        model.parameters(),
+        parameter_gradient_states,
+    ):
+        parameter.requires_grad_(requires_grad)
+
+    if was_training:
+        model.train()
+
+    return samples.detach()
+
+
+def train_energy_model(
+    model,
+    data_loader,
+    optimizer=None,
+    device="cpu",
+    epochs=10,
+    learning_rate=0.0001,
+    langevin_steps=60,
+    langevin_step_size=10.0,
+    langevin_noise_scale=0.005,
+    langevin_gradient_clip=0.03,
+    energy_regularization=0.1,
+    replay_buffer_size=10000,
+    reinitialize_probability=0.05,
+    checkpoint_dir="checkpoints",
+):
+    """
+    Train an Energy-Based Model on CIFAR-10.
+
+    Real images should receive lower energy.
+    Replay-buffer negative samples should receive higher energy.
+    """
+
+    os.makedirs(
+        checkpoint_dir,
+        exist_ok=True,
+    )
+
+    model.to(device)
+    model.train()
+
+    if optimizer is None:
+        optimizer = torch.optim.Adam(
+            model.parameters(),
+            lr=learning_rate,
+            betas=(0.0, 0.999),
+        )
+
+    replay_buffer = ReplayBuffer(
+        buffer_size=replay_buffer_size,
+        image_shape=(3, 32, 32),
+    )
+
+    for epoch in range(epochs):
+        total_loss = 0.0
+        total_real_energy = 0.0
+        total_fake_energy = 0.0
+
+        progress_bar = tqdm(
+            data_loader,
+            desc=(
+                f"Energy Epoch "
+                f"{epoch + 1}/{epochs}"
+            ),
+            leave=True,
+        )
+
+        for batch in progress_bar:
+            real_images = batch[0].to(
+                device,
+                non_blocking=True,
+            )
+
+            batch_size = real_images.size(0)
+
+            initial_negative_images, buffer_indices = (
+                replay_buffer.sample(
+                    batch_size=batch_size,
+                    device=device,
+                    reinitialize_probability=(
+                        reinitialize_probability
+                    ),
+                )
+            )
+
+            negative_images = langevin_sample(
+                model=model,
+                initial_images=initial_negative_images,
+                steps=langevin_steps,
+                step_size=langevin_step_size,
+                noise_scale=langevin_noise_scale,
+                gradient_clip=(
+                    langevin_gradient_clip
+                ),
+            )
+
+            replay_buffer.update(
+                indices=buffer_indices,
+                samples=negative_images,
+            )
+
+            model.train()
+            optimizer.zero_grad()
+
+            real_energy = model(real_images)
+            fake_energy = model(
+                negative_images.detach()
+            )
+
+            contrastive_loss = (
+                real_energy.mean()
+                - fake_energy.mean()
+            )
+
+            regularization_loss = (
+                energy_regularization
+                * (
+                    real_energy.pow(2).mean()
+                    + fake_energy.pow(2).mean()
+                )
+            )
+
+            loss = (
+                contrastive_loss
+                + regularization_loss
+            )
+
+            loss.backward()
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                max_norm=1.0,
+            )
+
+            optimizer.step()
+
+            real_energy_value = (
+                real_energy.mean().item()
+            )
+
+            fake_energy_value = (
+                fake_energy.mean().item()
+            )
+
+            energy_gap = (
+                fake_energy_value
+                - real_energy_value
+            )
+
+            total_loss += loss.item()
+            total_real_energy += (
+                real_energy_value
+            )
+            total_fake_energy += (
+                fake_energy_value
+            )
+
+            progress_bar.set_postfix(
+                {
+                    "loss": f"{loss.item():.4f}",
+                    "real_E": (
+                        f"{real_energy_value:.3f}"
+                    ),
+                    "fake_E": (
+                        f"{fake_energy_value:.3f}"
+                    ),
+                    "gap": f"{energy_gap:.3f}",
+                }
+            )
+
+        number_of_batches = len(data_loader)
+
+        average_loss = (
+            total_loss / number_of_batches
+        )
+
+        average_real_energy = (
+            total_real_energy
+            / number_of_batches
+        )
+
+        average_fake_energy = (
+            total_fake_energy
+            / number_of_batches
+        )
+
+        average_energy_gap = (
+            average_fake_energy
+            - average_real_energy
+        )
+
+        print(
+            f"Epoch [{epoch + 1}/{epochs}] "
+            f"Loss: {average_loss:.4f} "
+            f"Real Energy: "
+            f"{average_real_energy:.4f} "
+            f"Fake Energy: "
+            f"{average_fake_energy:.4f} "
+            f"Energy Gap: "
+            f"{average_energy_gap:.4f}"
+        )
+
+        torch.save(
+            {
+                "epoch": epoch + 1,
+                "model_state_dict": (
+                    model.state_dict()
+                ),
+                "optimizer_state_dict": (
+                    optimizer.state_dict()
+                ),
+                "loss": average_loss,
+                "real_energy": (
+                    average_real_energy
+                ),
+                "fake_energy": (
+                    average_fake_energy
+                ),
+                "energy_gap": (
+                    average_energy_gap
+                ),
+                "langevin_steps": (
+                    langevin_steps
+                ),
+                "langevin_step_size": (
+                    langevin_step_size
+                ),
+                "langevin_noise_scale": (
+                    langevin_noise_scale
+                ),
+                "langevin_gradient_clip": (
+                    langevin_gradient_clip
+                ),
+                "energy_regularization": (
+                    energy_regularization
+                ),
+            },
+            os.path.join(
+                checkpoint_dir,
+                "energy_checkpoint.pth",
+            ),
+        )
+
+        torch.save(
+            model.state_dict(),
+            os.path.join(
+                checkpoint_dir,
+                "energy_model.pth",
+            ),
+        )
+
+    return model
+
+
+def _extract_schedule_values(
+    schedule_values,
+    timesteps,
+    image_shape,
+):
+    """
+    Select one diffusion schedule value for each image.
+    """
+
+    batch_size = timesteps.shape[0]
+
+    selected_values = schedule_values.gather(
+        0,
+        timesteps,
+    )
+
+    return selected_values.reshape(
+        batch_size,
+        *([1] * (len(image_shape) - 1)),
+    )
+
+
+def train_diffusion(
+    model,
+    data_loader,
+    criterion=None,
+    optimizer=None,
+    device="cpu",
+    epochs=10,
+    diffusion_steps=100,
+    beta_start=0.0001,
+    beta_end=0.02,
+    learning_rate=0.0002,
+    checkpoint_dir="checkpoints",
+):
+    """
+    Train a diffusion model to predict image noise.
+    """
+
+    os.makedirs(
+        checkpoint_dir,
+        exist_ok=True,
+    )
+
+    model.to(device)
+    model.train()
+
+    if criterion is None:
+        criterion = torch.nn.MSELoss()
+
+    if optimizer is None:
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=learning_rate,
+        )
+
+    betas = torch.linspace(
+        beta_start,
+        beta_end,
+        diffusion_steps,
+        device=device,
+    )
+
+    alphas = 1.0 - betas
+
+    alpha_bars = torch.cumprod(
+        alphas,
+        dim=0,
+    )
+
+    square_root_alpha_bars = torch.sqrt(
+        alpha_bars,
+    )
+
+    square_root_one_minus_alpha_bars = (
+        torch.sqrt(
+            1.0 - alpha_bars,
+        )
+    )
+
+    for epoch in range(epochs):
+        total_loss = 0.0
+
+        progress_bar = tqdm(
+            data_loader,
+            desc=(
+                f"Diffusion Epoch "
+                f"{epoch + 1}/{epochs}"
+            ),
+            leave=True,
+        )
+
+        for batch in progress_bar:
+            clean_images = batch[0].to(
+                device,
+                non_blocking=True,
+            )
+
+            batch_size = clean_images.size(0)
+
+            timesteps = torch.randint(
+                low=0,
+                high=diffusion_steps,
+                size=(batch_size,),
+                device=device,
+                dtype=torch.long,
+            )
+
+            true_noise = torch.randn_like(
+                clean_images,
+            )
+
+            alpha_bar_values = (
+                _extract_schedule_values(
+                    square_root_alpha_bars,
+                    timesteps,
+                    clean_images.shape,
+                )
+            )
+
+            one_minus_alpha_bar_values = (
+                _extract_schedule_values(
+                    square_root_one_minus_alpha_bars,
+                    timesteps,
+                    clean_images.shape,
+                )
+            )
+
+            noisy_images = (
+                alpha_bar_values
+                * clean_images
+                + one_minus_alpha_bar_values
+                * true_noise
+            )
+
+            predicted_noise = model(
+                noisy_images,
+                timesteps,
+            )
+
+            loss = criterion(
+                predicted_noise,
+                true_noise,
+            )
+
+            optimizer.zero_grad()
+            loss.backward()
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                max_norm=1.0,
+            )
+
+            optimizer.step()
+
+            total_loss += loss.item()
+
+            progress_bar.set_postfix(
+                {
+                    "loss": (
+                        f"{loss.item():.4f}"
+                    ),
+                }
+            )
+
+        average_loss = (
+            total_loss / len(data_loader)
+        )
+
+        print(
+            f"Epoch [{epoch + 1}/{epochs}] "
+            f"Diffusion Loss: "
+            f"{average_loss:.4f}"
+        )
+
+        torch.save(
+            {
+                "epoch": epoch + 1,
+                "model_state_dict": (
+                    model.state_dict()
+                ),
+                "optimizer_state_dict": (
+                    optimizer.state_dict()
+                ),
+                "loss": average_loss,
+                "diffusion_steps": (
+                    diffusion_steps
+                ),
+                "beta_start": beta_start,
+                "beta_end": beta_end,
+            },
+            os.path.join(
+                checkpoint_dir,
+                "diffusion_checkpoint.pth",
+            ),
+        )
+
+        torch.save(
+            model.state_dict(),
+            os.path.join(
+                checkpoint_dir,
+                "diffusion_model.pth",
+            ),
+        )
+
+    return model

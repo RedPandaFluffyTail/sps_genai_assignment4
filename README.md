@@ -1,202 +1,287 @@
-# Assignment 3: GAN Image Generation
+# SPS GenAI Assignment 4: Advanced Image Generation
 
-This project implements a Generative Adversarial Network (GAN) using PyTorch and adds it to a FastAPI application with Docker deployment.
+This repository contains the implementation for Assignment 4. It extends the FastAPI application from previous assignments by adding two CIFAR-10 image generators:
 
-The GAN is trained on the MNIST dataset to generate handwritten digit images.
+1. An Energy-Based Model using Langevin dynamics
+2. A Diffusion Model using iterative reverse diffusion
+
+The project supports local GPU training and CPU-based Docker inference.
+
+## Assignment Requirements
+
+The implementation includes:
+
+- An Energy-Based Model trained on CIFAR-10
+- A Diffusion Model trained on CIFAR-10
+- FastAPI endpoints for running image generation
+- Pretrained model checkpoints
+- A Docker deployment that runs on a CPU-only machine
+- Previous Assignment 1–3 functionality retained
 
 ## Project Structure
 
 ```text
-SPS_GENAI_ASSIGNMENT3/
+.
 ├── app/
 │   ├── bigram_model.py
 │   ├── cifar10_cnn.pth
 │   └── gan_generator.pth
+├── checkpoints/
+│   ├── energy_model.pth
+│   └── diffusion_model.pth
 ├── helper_lib/
-│   ├── model.py
-│   ├── trainer.py
-│   ├── generator.py
+│   ├── checkpoints.py
 │   ├── data_loader.py
 │   ├── evaluator.py
-│   ├── checkpoints.py
+│   ├── generator.py
+│   ├── model.py
+│   ├── trainer.py
 │   └── utils.py
-├── main.py
-├── train_assignment3.py
 ├── Dockerfile
+├── main.py
 ├── pyproject.toml
-├── uv.lock
-└── README.md
+├── train_assignment4.py
+└── uv.lock
 ```
 
-## Overview
+## Models
 
-Assignment 3 focuses on image generation with a GAN.
+### Energy-Based Model
 
-The project includes:
-
-1. A PyTorch GAN model.
-2. A training script using the MNIST dataset.
-3. Helper library updates for the GAN model, training loop, and image generation.
-4. A FastAPI endpoint that returns generated images.
-5. Docker deployment so the API can run on another machine.
-
-## GAN Components
-
-### Generator
-
-The generator takes a random latent vector as input and creates a MNIST-like handwritten digit image.
-
-### Discriminator
-
-The discriminator takes an image as input and predicts whether the image is real or generated.
-
-### Training Loop
-
-The discriminator and generator are trained separately.
-
-The discriminator learns to distinguish real MNIST images from generated images.
-
-The generator learns to create images that can fool the discriminator.
-
-### Image Generator Utility
-
-The helper library includes image generation functions that can:
-
-1. Generate one image.
-2. Generate a grid of images.
-3. Convert generated images into PNG format for FastAPI responses.
-
-## Training
-
-To train the GAN locally, run:
-
-```bash
-python train_assignment3.py
-```
-
-This downloads the MNIST dataset, trains the GAN, and saves the trained generator to:
+The Energy-Based Model receives a CIFAR-10 image with shape:
 
 ```text
-app/gan_generator.pth
+(batch_size, 3, 32, 32)
 ```
 
-## Run Locally
+It outputs one scalar energy value for each image.
 
-Start the FastAPI server locally:
+Real CIFAR-10 images are trained to receive lower energy values than negative samples. Negative samples are generated using Langevin dynamics by computing gradients with respect to the input images.
+
+The implementation also uses:
+
+- A persistent replay buffer
+- Random sample reinitialization
+- Gradient clipping
+- Energy regularization
+- Langevin sampling
+
+The deployed EBM checkpoint was selected based on actual generation quality after training on a 5,000-image CIFAR-10 subset for 3 epochs.
+
+### Diffusion Model
+
+The Diffusion Model is a lightweight U-Net-style network with:
+
+- Sinusoidal timestep embeddings
+- Residual convolution blocks
+- Downsampling and upsampling layers
+- Skip connections
+- Noise prediction training objective
+
+The model was trained on the complete CIFAR-10 training dataset for 10 epochs using 100 diffusion steps.
+
+During generation, the API starts from Gaussian noise and performs iterative reverse diffusion.
+
+## Training Environment
+
+The models were trained locally with:
+
+```text
+GPU: NVIDIA GeForce RTX 4060 Laptop GPU
+PyTorch: 2.7.1+cu126
+CUDA runtime: 12.6
+```
+
+GPU training is optional. The training script automatically uses CUDA when available and otherwise falls back to CPU.
+
+## Install Dependencies
+
+This project uses `uv`.
 
 ```bash
-uvicorn main:app --reload
+uv sync
 ```
 
-Then open:
+## Train the Models
+
+### Quick Smoke Test
+
+Use a small subset to verify that the training pipeline works:
+
+```bash
+uv run python train_assignment4.py \
+  --model both \
+  --epochs 1 \
+  --batch-size 32 \
+  --subset-size 64 \
+  --smoke-test
+```
+
+### Train the Diffusion Model
+
+```bash
+uv run python train_assignment4.py \
+  --model diffusion \
+  --epochs 10 \
+  --batch-size 64
+```
+
+### Train the Energy-Based Model
+
+```bash
+uv run python train_assignment4.py \
+  --model energy \
+  --epochs 3 \
+  --batch-size 64 \
+  --subset-size 5000
+```
+
+The final model files are saved as:
+
+```text
+checkpoints/energy_model.pth
+checkpoints/diffusion_model.pth
+```
+
+## Run the API Locally
+
+```bash
+uv run uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+Open the interactive API documentation:
 
 ```text
 http://127.0.0.1:8000/docs
 ```
 
-## Docker Deployment
+## Assignment 4 API Endpoints
 
-Build the Docker image:
+### Health Check
 
-```bash
-docker build -t assignment3-gan .
+```http
+GET /health
 ```
 
-Run the Docker container:
+Confirms that the API and model checkpoints loaded successfully.
 
-```bash
-docker run -p 8000:8000 assignment3-gan
+Example response:
+
+```json
+{
+  "status": "ok",
+  "device": "cuda",
+  "energy_model_loaded": true,
+  "diffusion_model_loaded": true
+}
 ```
 
-Then open:
+### Generate Energy-Based Model Images
+
+```http
+GET /generate_energy_image
+```
+
+Default parameters:
 
 ```text
-http://127.0.0.1:8000/docs
+num_samples = 4
+sampling_steps = 200
+step_size = 10.0
+noise_scale = 0.005
+gradient_clip = 0.03
+seed = 42
 ```
 
-## API Endpoints
+The endpoint starts with random images and repeatedly modifies the input tensors in the direction of lower model energy.
 
-### Root
+It returns a PNG image grid.
+
+### Generate Diffusion Model Images
+
+```http
+GET /generate_diffusion_image
+```
+
+Default parameters:
 
 ```text
-GET /
+num_samples = 4
+diffusion_steps = 100
+seed = 42
 ```
 
-Returns a list of available endpoints.
+The endpoint performs reverse diffusion and returns a PNG image grid.
 
-### Text Generation
+## Previous Assignment Endpoints
+
+The API also retains the earlier endpoints:
 
 ```text
 POST /generate
-```
-
-Generates text using the bigram text generation model from the earlier assignment.
-
-### Word Embeddings
-
-```text
 POST /embeddings
-```
-
-Returns a word embedding using spaCy.
-
-### CIFAR-10 Prediction
-
-```text
 POST /predict
+GET  /generate_gan_image
+GET  /generate_gan_grid
 ```
 
-Classifies an uploaded image using the CIFAR-10 CNN model from Assignment 2.
+The legacy embeddings endpoint requires the `en_core_web_lg` spaCy model when used.
 
-### GAN Single Image Generation
+## Docker Deployment
+
+Build the image:
+
+```bash
+docker build -t sps-genai-assignment4 .
+```
+
+Run the container:
+
+```bash
+docker run --rm -p 8000:8000 sps-genai-assignment4
+```
+
+Open:
 
 ```text
-GET /generate_gan_image
+http://127.0.0.1:8000/docs
 ```
 
-Returns one generated MNIST-like handwritten digit image as a PNG image.
+The Docker image uses CPU-based PyTorch so it can run on an instructor machine without an NVIDIA GPU.
 
-### GAN Image Grid Generation
+A successful Docker health response should contain:
+
+```json
+{
+  "status": "ok",
+  "device": "cpu",
+  "cuda_available": false,
+  "energy_model_loaded": true,
+  "diffusion_model_loaded": true,
+  "energy_model_path": "/code/checkpoints/energy_model.pth",
+  "diffusion_model_path": "/code/checkpoints/diffusion_model.pth"
+}
+```
+
+## Docker-Tested Endpoints
+
+The following endpoints were successfully tested inside the final Docker container:
 
 ```text
-GET /generate_gan_grid?num_samples=10
+GET /health
+GET /generate_energy_image
+GET /generate_diffusion_image
 ```
 
-Returns a grid of generated MNIST-like handwritten digit images as a PNG image.
-
-The `num_samples` parameter must be between 1 and 25.
-
-## Docker Test Result
-
-The Dockerized FastAPI app was tested successfully.
-
-Both GAN endpoints returned status code 200 and PNG image responses:
+Each generation endpoint returned:
 
 ```text
-GET /generate_gan_image
-GET /generate_gan_grid?num_samples=10
+HTTP 200
+Content-Type: image/png
 ```
 
-## Files Updated for Assignment 3
-
-The main Assignment 3 updates are:
+## Repository
 
 ```text
-helper_lib/model.py
-helper_lib/trainer.py
-helper_lib/generator.py
-train_assignment3.py
-main.py
-Dockerfile
-README.md
+https://github.com/RedPandaFluffyTail/sps_genai_assignment4
 ```
-
-## Notes
-
-The trained GAN generator is included at:
-
-```text
-app/gan_generator.pth
-```
-
-This allows the Dockerized API to generate images without requiring the instructor to retrain the model first.
